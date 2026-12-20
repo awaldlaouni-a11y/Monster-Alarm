@@ -1,0 +1,37 @@
+name: Monster Energy Scanner
+
+on:
+  schedule:
+    # Läuft jeden Sonntag um 18:00 UTC und Montag um 07:00 UTC
+    - cron: "0 18 * * 0"
+    - cron: "0 7 * * 1"
+  workflow_dispatch: # Erlaubt dir manuelles Testen per Klick!
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install requests
+
+      - name: Angebote prüfen
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          GSCRIPT_URL: ${{ secrets.GSCRIPT_URL }}
+        run: python check_monster.py
+
+      - name: seen.json speichern
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add seen.json
+          git diff --staged --quiet || git commit -m "Update seen.json"
+          git push
