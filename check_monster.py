@@ -43,6 +43,7 @@ def send_ntfy(laden, preis, zeitraum):
 
 def add_to_calendar(laden, preis, start_date, end_date, info=""):
     if not GSCRIPT_URL:
+        print("GSCRIPT_URL fehlt!")
         return
     payload = {
         "laden": laden,
@@ -51,7 +52,11 @@ def add_to_calendar(laden, preis, start_date, end_date, info=""):
         "end": end_date,
         "info": info,
     }
-    requests.post(GSCRIPT_URL, json=payload, timeout=15)
+    try:
+        r = requests.post(GSCRIPT_URL, json=payload, timeout=15, allow_redirects=True)
+        print(f"Calendar POST {laden}: HTTP {r.status_code} -> {r.text[:200]}")
+    except Exception as e:
+        print(f"Calendar POST Fehler ({laden}): {e}")
 
 
 def fetch_offers():
