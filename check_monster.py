@@ -4,7 +4,7 @@ import re
 from datetime import datetime, timedelta
 import requests
 
-PLZ = "52477"
+
 MAX_PREIS = 0.99
 ERLAUBTE_LAEDEN = ["aldi", "lidl", "rewe", "penny", "kaufland", "edeka"]
 
