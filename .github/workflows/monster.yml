@@ -6,7 +6,7 @@ on:
     - cron: "0 7 * * *"
 
 concurrency:
-  group: monster-scanner-${{ github.ref }}
+  group: monster-scanner-public-2-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
