@@ -2,10 +2,10 @@ import hashlib
 import json
 import os
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 
@@ -14,6 +14,7 @@ SOURCES = [
 ]
 
 MAX_PRICE = 0.99
+MAX_DAYS_AHEAD = 14
 SEEN_FILE = Path("seen.json")
 HEADERS = {
     "User-Agent": (
@@ -46,6 +47,10 @@ UNTIL_DATE_RE = re.compile(
 )
 SKIP_TEXT_RE = re.compile(
     r"\b(häufige fragen|faq|im durchschnitt|pro dose|weitere supermärkte|am günstigsten ist)\b",
+    re.IGNORECASE,
+)
+STORE_SUBPAGE_RE = re.compile(
+    r"/monster-energy-0-5l/(?:aldi|lidl|rewe|edeka|kaufland|netto|penny|trinkgut|rossmann|norma|diska|combi|konsum|markant)",
     re.IGNORECASE,
 )
 
@@ -197,17 +202,25 @@ def parse_period(text: str, today: date) -> tuple[date, date] | None:
     return None
 
 
+def is_store_subpage_link(link: str) -> bool:
+    path = urlparse(link).path.rstrip("/").lower()
+    return bool(STORE_SUBPAGE_RE.search(path))
+
+
 def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
     parser = CardCollector()
     parser.feed(html)
 
+    max_allowed_end = today + timedelta(days=MAX_DAYS_AHEAD)
+
     stats = {
         "cards": len(parser.cards),
         "faq_skipped": 0,
+        "subpage_skipped": 0,
         "too_expensive": 0,
         "store_filtered": 0,
         "no_date": 0,
-        "expired": 0,
+        "expired_or_far": 0,
         "ok": 0,
     }
 
@@ -218,6 +231,11 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
         norm_text = re.sub(r"\s+", " ", text).strip()
         if SKIP_TEXT_RE.search(norm_text):
             stats["faq_skipped"] += 1
+            continue
+
+        link = urljoin(source_url, href) if href else source_url
+        if is_store_subpage_link(link):
+            stats["subpage_skipped"] += 1
             continue
 
         price_matches = PRICE_RE.findall(norm_text)
@@ -241,11 +259,10 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
             continue
 
         start_dt, end_dt = period
-        if end_dt < today:
-            stats["expired"] += 1
+        if end_dt < today or start_dt > max_allowed_end:
+            stats["expired_or_far"] += 1
             continue
 
-        link = urljoin(source_url, href) if href else source_url
         price_str = f"{best_price:.2f}".replace(".", ",")
         key = (store, price_str, start_dt.isoformat(), end_dt.isoformat())
         if key in seen_local:
