@@ -2,7 +2,7 @@ import hashlib
 import json
 import os
 import re
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -85,7 +85,6 @@ def clean_html_text(html_fragment: str) -> str:
 def normalize_store(text: str) -> str | None:
     low = text.lower()
 
-    # Aldi Nord / Süd zuerst trennen, sonst Fallback auf "Aldi"
     if re.search(r"\baldi[\s_-]*(süd|sued|sud)\b", low):
         return "Aldi Süd"
     if re.search(r"\baldi[\s_-]*nord\b", low):
@@ -163,6 +162,19 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
     if not blocks:
         blocks = [html]
 
+    page_period = parse_period(clean_html_text(html[:20000]), today)
+    fallback_period = page_period or (today, today + timedelta(days=6))
+
+    stats = {
+        "monster_blocks": 0,
+        "no_price": 0,
+        "too_expensive": 0,
+        "store_filtered": 0,
+        "date_fallback": 0,
+        "expired": 0,
+        "ok": 0,
+    }
+
     deals: list[dict] = []
     seen_local: set[tuple] = set()
 
@@ -170,26 +182,32 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
         text = clean_html_text(block)
         if "monster" not in text.lower():
             continue
+        stats["monster_blocks"] += 1
 
         price_matches = PRICE_RE.findall(text)
         if not price_matches:
+            stats["no_price"] += 1
             continue
 
         prices = [float(f"{int(e)}.{int(c):02d}") for e, c in price_matches]
         best_price = min(prices)
         if best_price > MAX_PRICE:
+            stats["too_expensive"] += 1
             continue
 
         store = normalize_store(text)
         if store not in ALLOWED_STORES:
+            stats["store_filtered"] += 1
             continue
 
         period = parse_period(text, today)
         if not period:
-            continue
+            period = fallback_period
+            stats["date_fallback"] += 1
 
         start_dt, end_dt = period
         if end_dt < today:
+            stats["expired"] += 1
             continue
 
         href_match = re.search(r'href=["\']([^"\']+)["\']', block, re.IGNORECASE)
@@ -201,6 +219,7 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
             continue
         seen_local.add(key)
 
+        stats["ok"] += 1
         deals.append(
             {
                 "laden": store,
@@ -211,6 +230,7 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
             }
         )
 
+    print(f"Quelle {source_url} -> Stats: {stats}")
     return deals
 
 
@@ -258,6 +278,7 @@ def main() -> None:
     for url in SOURCES:
         try:
             resp = requests.get(url, headers=HEADERS, timeout=25)
+            print(f"HTTP {resp.status_code} ({len(resp.text)} chars) von {url}")
             resp.raise_for_status()
             raw_candidates.extend(extract_deals(resp.text, url, today))
         except Exception as exc:
