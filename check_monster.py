@@ -3,6 +3,7 @@ import json
 import os
 import re
 from datetime import date, datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -35,7 +36,7 @@ ALLOWED_STORES = (
     "Rossmann",
 )
 
-PRICE_RE = re.compile(r"(\d+)[,.](\d{2})\s*€?")
+PRICE_RE = re.compile(r"(\d+)[,.](\d{2})\s*€")
 DATE_RANGE_RE = re.compile(
     r"(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?\s*(?:-|–|bis)\s*(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?"
 )
@@ -43,11 +44,51 @@ UNTIL_DATE_RE = re.compile(
     r"\b(?:gültig\s+)?bis\s+(\d{1,2})\.(\d{1,2})\.?(?:(\d{2,4}))?",
     re.IGNORECASE,
 )
-TAG_RE = re.compile(r"<[^>]+>")
-BLOCK_RE = re.compile(
-    r"<(?:a|article|li|div|tr|section)[^>]*>.*?</(?:a|article|li|div|tr|section)>",
-    re.IGNORECASE | re.DOTALL,
+SKIP_TEXT_RE = re.compile(
+    r"\b(häufige fragen|faq|im durchschnitt|pro dose|weitere supermärkte|am günstigsten ist)\b",
+    re.IGNORECASE,
 )
+
+
+class CardCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.stack: list[dict] = []
+        self.cards: list[tuple[str, str | None]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in ("script", "style", "svg", "noscript"):
+            self.stack.append({"tag": tag, "skip": True, "text": [], "href": None})
+            return
+        attr_map = dict(attrs)
+        href = attr_map.get("href")
+        self.stack.append({"tag": tag, "skip": False, "text": [], "href": href})
+
+    def handle_data(self, data: str) -> None:
+        if not self.stack or self.stack[-1]["skip"]:
+            return
+        cleaned = data.strip()
+        if cleaned:
+            self.stack[-1]["text"].append(cleaned)
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self.stack:
+            return
+        node = self.stack.pop()
+        text = " ".join(node["text"])
+        href = node["href"]
+
+        if self.stack and not self.stack[-1]["skip"]:
+            if text:
+                self.stack[-1]["text"].append(text)
+            if href and not self.stack[-1]["href"]:
+                self.stack[-1]["href"] = href
+
+        if not node["skip"] and text and len(text) <= 400:
+            if PRICE_RE.search(text) and (
+                UNTIL_DATE_RE.search(text) or DATE_RANGE_RE.search(text)
+            ):
+                self.cards.append((text, href))
 
 
 def load_seen() -> set[str]:
@@ -67,22 +108,6 @@ def save_seen(seen: set[str]) -> None:
         json.dumps(sorted(seen), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-
-
-def clean_html_text(html_fragment: str) -> str:
-    no_script = re.sub(
-        r"<(script|style)[^>]*>.*?</\1>", " ", html_fragment, flags=re.DOTALL | re.I
-    )
-    text = TAG_RE.sub(" ", no_script)
-    text = (
-        text.replace("&euro;", "€")
-        .replace("&amp;", "&")
-        .replace("&ndash;", "-")
-        .replace("&mdash;", "-")
-        .replace("&#8211;", "-")
-        .replace("&nbsp;", " ")
-    )
-    return re.sub(r"\s+", " ", text).strip()
 
 
 def normalize_store(text: str) -> str | None:
@@ -173,13 +198,12 @@ def parse_period(text: str, today: date) -> tuple[date, date] | None:
 
 
 def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
-    blocks = BLOCK_RE.findall(html)
-    if not blocks:
-        blocks = [html]
+    parser = CardCollector()
+    parser.feed(html)
 
     stats = {
-        "candidates": 0,
-        "no_price": 0,
+        "cards": len(parser.cards),
+        "faq_skipped": 0,
         "too_expensive": 0,
         "store_filtered": 0,
         "no_date": 0,
@@ -190,20 +214,14 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
     deals: list[dict] = []
     seen_local: set[tuple] = set()
 
-    for block in blocks:
-        text = clean_html_text(block)
-        if len(text) > 1200:
+    for text, href in parser.cards:
+        norm_text = re.sub(r"\s+", " ", text).strip()
+        if SKIP_TEXT_RE.search(norm_text):
+            stats["faq_skipped"] += 1
             continue
 
-        price_matches = PRICE_RE.findall(text)
-        store = normalize_store(text)
-        if not store and not price_matches:
-            continue
-
-        stats["candidates"] += 1
-
+        price_matches = PRICE_RE.findall(norm_text)
         if not price_matches:
-            stats["no_price"] += 1
             continue
 
         prices = [float(f"{int(e)}.{int(c):02d}") for e, c in price_matches]
@@ -212,14 +230,14 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
             stats["too_expensive"] += 1
             continue
 
+        store = normalize_store(norm_text)
         if store not in ALLOWED_STORES:
             stats["store_filtered"] += 1
             continue
 
-        period = parse_period(text, today)
+        period = parse_period(norm_text, today)
         if not period:
             stats["no_date"] += 1
-            print(f"DEBUG no_date [{store} | {best_price:.2f}]: {text[:220]}")
             continue
 
         start_dt, end_dt = period
@@ -227,9 +245,7 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
             stats["expired"] += 1
             continue
 
-        href_match = re.search(r'href=["\']([^"\']+)["\']', block, re.IGNORECASE)
-        link = urljoin(source_url, href_match.group(1)) if href_match else source_url
-
+        link = urljoin(source_url, href) if href else source_url
         price_str = f"{best_price:.2f}".replace(".", ",")
         key = (store, price_str, start_dt.isoformat(), end_dt.isoformat())
         if key in seen_local:
