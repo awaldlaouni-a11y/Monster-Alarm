@@ -284,13 +284,16 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
     return deals
 
 
+def format_short_date(iso_date: str) -> str:
+    return date.fromisoformat(iso_date).strftime("%d.%m.%y")
+
+
 def send_ntfy(ntfy_url: str, deal: dict) -> None:
     if not ntfy_url:
         return
-    msg = (
-        f"{deal['laden']}: {deal['preis']}€ "
-        f"({deal['start']} bis {deal['end']})"
-    )
+    start_fmt = format_short_date(deal["start"])
+    end_fmt = format_short_date(deal["end"])
+    msg = f"{deal['laden']}: {deal['preis']}€ ({start_fmt} bis {end_fmt})"
     resp = requests.post(
         ntfy_url,
         data=msg.encode("utf-8"),
