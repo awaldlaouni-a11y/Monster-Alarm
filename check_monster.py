@@ -2,14 +2,14 @@ import hashlib
 import json
 import os
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin
 
 import requests
 
 SOURCES = [
-    "https://www.energy-angebote.de/",
+    "https://energy-angebote.de/monster-energy-0-5l",
 ]
 
 MAX_PRICE = 0.99
@@ -170,22 +170,16 @@ def parse_period(text: str, today: date) -> tuple[date, date] | None:
 
 
 def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
-    page_text = clean_html_text(html).lower()
-    page_has_monster = "monster" in page_text
-
     blocks = BLOCK_RE.findall(html)
     if not blocks:
         blocks = [html]
-
-    page_period = parse_period(clean_html_text(html[:20000]), today)
-    fallback_period = page_period or (today, today + timedelta(days=6))
 
     stats = {
         "candidates": 0,
         "no_price": 0,
         "too_expensive": 0,
         "store_filtered": 0,
-        "date_fallback": 0,
+        "no_date": 0,
         "expired": 0,
         "ok": 0,
     }
@@ -200,8 +194,7 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
 
         price_matches = PRICE_RE.findall(text)
         store = normalize_store(text)
-        has_monster = "monster" in text.lower() or (page_has_monster and store is not None)
-        if not has_monster and not price_matches:
+        if not store and not price_matches:
             continue
 
         stats["candidates"] += 1
@@ -222,8 +215,8 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
 
         period = parse_period(text, today)
         if not period:
-            period = fallback_period
-            stats["date_fallback"] += 1
+            stats["no_date"] += 1
+            continue
 
         start_dt, end_dt = period
         if end_dt < today:
