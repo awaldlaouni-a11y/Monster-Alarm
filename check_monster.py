@@ -1,140 +1,294 @@
+import hashlib
 import json
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timezone
+from pathlib import Path
+from urllib.parse import urljoin
+
 import requests
 
+SOURCES = [
+    "https://www.energy-angebote.de/",
+    "https://www.marktguru.de/",
+]
 
-MAX_PREIS = 0.99
-ERLAUBTE_LAEDEN = ["aldi", "lidl", "rewe", "penny", "kaufland", "edeka"]
+MAX_PRICE = 0.99
+SEEN_FILE = Path("seen.json")
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    )
+}
 
-NTFY_URL = os.environ.get("NTFY_URL")
-GSCRIPT_URL = os.environ.get("GSCRIPT_URL")
-SEEN_FILE = "seen.json"
+ALLOWED_STORES = (
+    "Aldi Nord",
+    "Aldi Süd",
+    "Aldi",
+    "Lidl",
+    "Rewe",
+    "Edeka",
+    "Kaufland",
+    "Netto",
+    "Penny",
+    "Trinkgut",
+    "Rossmann",
+)
+
+PRICE_RE = re.compile(r"(\d+)[,.](\d{2})\s*€")
+DATE_RANGE_RE = re.compile(
+    r"(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?\s*(?:-|–|bis)\s*(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?"
+)
+TAG_RE = re.compile(r"<[^>]+>")
+BLOCK_RE = re.compile(
+    r"<(?:article|li|div|tr|section)[^>]*>.*?</(?:article|li|div|tr|section)>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
-def load_seen():
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
+def load_seen() -> set[str]:
+    if not SEEN_FILE.exists():
+        return set()
+    try:
+        raw = json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {str(x) for x in raw}
+    except Exception:
+        pass
     return set()
 
 
-def save_seen(seen):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(list(seen)), f, indent=2)
-
-
-def send_ntfy(laden, preis, zeitraum):
-    if not NTFY_URL:
-        return
-    msg = f"Monster Energy bei {laden} für {preis:.2f} € ({zeitraum})"
-    requests.post(
-        NTFY_URL,
-        data=msg.encode("utf-8"),
-        headers={
-            "Title": "Monster im Angebot!",
-            "Priority": "high",
-            "Tags": "zap,shopping_cart",
-        },
-        timeout=10,
+def save_seen(seen: set[str]) -> None:
+    SEEN_FILE.write_text(
+        json.dumps(sorted(seen), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
     )
 
 
-def add_to_calendar(laden, preis, start_date, end_date, info=""):
-    if not GSCRIPT_URL:
-        print("GSCRIPT_URL fehlt!")
-        return
-    payload = {
-        "laden": laden,
-        "preis": f"{preis:.2f}".replace(".", ","),
-        "start": start_date,
-        "end": end_date,
-        "info": info,
+def clean_html_text(html_fragment: str) -> str:
+    no_script = re.sub(
+        r"<(script|style)[^>]*>.*?</\1>", " ", html_fragment, flags=re.DOTALL | re.I
+    )
+    text = TAG_RE.sub(" ", no_script)
+    text = (
+        text.replace("&euro;", "€")
+        .replace("&amp;", "&")
+        .replace("&ndash;", "-")
+        .replace("&mdash;", "-")
+        .replace("&#8211;", "-")
+        .replace("&nbsp;", " ")
+    )
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def normalize_store(text: str) -> str | None:
+    low = text.lower()
+
+    # Aldi Nord / Süd zuerst trennen, sonst Fallback auf "Aldi"
+    if re.search(r"\baldi[\s_-]*(süd|sued|sud)\b", low):
+        return "Aldi Süd"
+    if re.search(r"\baldi[\s_-]*nord\b", low):
+        return "Aldi Nord"
+    if re.search(r"(?<!\w)aldi(?!\w)", low):
+        return "Aldi"
+
+    store_patterns = {
+        "Lidl": r"(?<!\w)lidl(?!\w)",
+        "Rewe": r"(?<!\w)rewe(?!\w)",
+        "Edeka": r"(?<!\w)edeka(?!\w)",
+        "Kaufland": r"(?<!\w)kaufland(?!\w)",
+        "Netto": r"(?<!\w)netto(?:\s+marken-discount)?(?!\w)",
+        "Penny": r"(?<!\w)penny(?!\w)",
+        "Trinkgut": r"(?<!\w)trinkgut(?!\w)",
+        "Rossmann": r"(?<!\w)rossmann(?!\w)",
     }
+
+    for store, pattern in store_patterns.items():
+        if re.search(pattern, low):
+            return store
+
+    return None
+
+
+def parse_year(raw_year: str | None, fallback: int) -> int:
+    if not raw_year:
+        return fallback
+    val = int(raw_year)
+    return 2000 + val if val < 100 else val
+
+
+def parse_period(text: str, today: date) -> tuple[date, date] | None:
+    match = DATE_RANGE_RE.search(text)
+    if not match:
+        return None
+
+    d1, m1, y1, d2, m2, y2 = match.groups()
+    day1, month1 = int(d1), int(m1)
+    day2, month2 = int(d2), int(m2)
+
+    start_year = parse_year(y1, today.year)
     try:
-        r = requests.post(GSCRIPT_URL, json=payload, timeout=15, allow_redirects=True)
-        print(f"Calendar POST {laden}: HTTP {r.status_code} -> {r.text[:200]}")
-    except Exception as e:
-        print(f"Calendar POST Fehler ({laden}): {e}")
+        start_dt = date(start_year, month1, day1)
+    except ValueError:
+        return None
 
-
-def fetch_offers():
-    headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
-        "Accept-Language": "de-DE,de;q=0.9",
-    }
-    candidates = [
-        "https://energy-angebote.de/monster-energy-0-5l",
-        "https://www.marktguru.de/search/Monster%20Energy",
-    ]
-    offers = []
-    today = datetime.utcnow().strftime("%Y-%m-%d")
-    end_dt = (datetime.utcnow() + timedelta(days=7)).strftime("%Y-%m-%d")
-
-    for url in candidates:
+    if not y1 and (start_dt - today).days > 180:
+        start_year -= 1
         try:
-            r = requests.get(url, headers=headers, timeout=15)
-            if r.status_code != 200:
-                print(f"Quelle {url} -> HTTP {r.status_code}")
-                continue
+            start_dt = date(start_year, month1, day1)
+        except ValueError:
+            return None
 
-            html = re.sub(r"<[^>]+>", " ", r.text)
-            html = re.sub(r"\s+", " ", html)
+    end_year = parse_year(y2, start_year)
+    try:
+        end_dt = date(end_year, month2, day2)
+    except ValueError:
+        return None
 
-            for match in re.finditer(
-                r"(?i)\b(aldi|lidl|rewe|penny|kaufland|edeka)\b.{0,180}?(\d[,.]\d{2})\s*(?:€|eur)?",
-                html,
-            ):
-                laden = match.group(1).upper()
-                preis = float(match.group(2).replace(",", "."))
-                if 0.40 <= preis <= MAX_PREIS:
-                    offers.append({
-                        "laden": laden,
-                        "preis": preis,
-                        "valid_from": today,
-                        "valid_to": end_dt,
-                        "info": f"Quelle: {url}",
-                    })
-        except Exception as e:
-            print(f"Fehler bei {url}: {e}")
+    if not y2 and end_dt < start_dt:
+        try:
+            end_dt = date(start_year + 1, month2, day2)
+        except ValueError:
+            return None
 
-    return offers
+    if end_dt < start_dt:
+        return None
+
+    return start_dt, end_dt
 
 
-def main():
+def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
+    blocks = BLOCK_RE.findall(html)
+    if not blocks:
+        blocks = [html]
+
+    deals: list[dict] = []
+    seen_local: set[tuple] = set()
+
+    for block in blocks:
+        text = clean_html_text(block)
+        if "monster" not in text.lower():
+            continue
+
+        price_matches = PRICE_RE.findall(text)
+        if not price_matches:
+            continue
+
+        prices = [float(f"{int(e)}.{int(c):02d}") for e, c in price_matches]
+        best_price = min(prices)
+        if best_price > MAX_PRICE:
+            continue
+
+        store = normalize_store(text)
+        if store not in ALLOWED_STORES:
+            continue
+
+        period = parse_period(text, today)
+        if not period:
+            continue
+
+        start_dt, end_dt = period
+        if end_dt < today:
+            continue
+
+        href_match = re.search(r'href=["\']([^"\']+)["\']', block, re.IGNORECASE)
+        link = urljoin(source_url, href_match.group(1)) if href_match else source_url
+
+        price_str = f"{best_price:.2f}".replace(".", ",")
+        key = (store, price_str, start_dt.isoformat(), end_dt.isoformat())
+        if key in seen_local:
+            continue
+        seen_local.add(key)
+
+        deals.append(
+            {
+                "laden": store,
+                "preis": price_str,
+                "start": start_dt.isoformat(),
+                "end": end_dt.isoformat(),
+                "info": link,
+            }
+        )
+
+    return deals
+
+
+def send_ntfy(ntfy_url: str, deal: dict) -> None:
+    if not ntfy_url:
+        return
+    msg = (
+        f"{deal['laden']}: {deal['preis']}€ "
+        f"({deal['start']} bis {deal['end']})"
+    )
+    resp = requests.post(
+        ntfy_url,
+        data=msg.encode("utf-8"),
+        headers={"Title": "Monster Energy Deal", "Tags": "zap,rotating_light"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+
+
+def send_calendar(gscript_url: str, deal: dict) -> str:
+    if not gscript_url:
+        return "SKIPPED"
+    resp = requests.post(
+        gscript_url,
+        json=deal,
+        timeout=30,
+        allow_redirects=True,
+    )
+    resp.raise_for_status()
+    return resp.text.strip()
+
+
+def deal_fingerprint(deal: dict) -> str:
+    raw = f"{deal['laden']}|{deal['preis']}|{deal['start']}|{deal['end']}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def main() -> None:
+    today = datetime.now(timezone.utc).date()
+
+    ntfy_url = os.environ.get("NTFY_URL", "").strip()
+    gscript_url = os.environ.get("GSCRIPT_URL", "").strip()
+
+    raw_candidates: list[dict] = []
+    for url in SOURCES:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=25)
+            resp.raise_for_status()
+            raw_candidates.extend(extract_deals(resp.text, url, today))
+        except Exception as exc:
+            print(f"Fehler beim Laden von {url}: {exc}")
+
+    print(
+        f"Gefundene gültige Treffer (<= {MAX_PRICE:.2f}€, nicht abgelaufen): "
+        f"{len(raw_candidates)}"
+    )
+
     seen = load_seen()
-    offers = fetch_offers()
-    print(f"Gefundene Roh-Treffer: {len(offers)}")
-    neu_gefunden = False
+    new_count = 0
 
-    for o in offers:
-        laden = o["laden"]
-        preis = o["preis"]
-        valid_from = o["valid_from"]
-        valid_to = o["valid_to"]
-
-        if preis > MAX_PREIS:
-            continue
-        if not any(l in laden.lower() for l in ERLAUBTE_LAEDEN):
+    for deal in raw_candidates:
+        fp = deal_fingerprint(deal)
+        if fp in seen:
             continue
 
-        end_cal = (
-            datetime.strptime(valid_to, "%Y-%m-%d") + timedelta(days=1)
-        ).strftime("%Y-%m-%d")
-        offer_id = f"{laden.lower()}-{preis:.2f}-{valid_from}-{valid_to}"
-        if offer_id in seen:
-            continue
+        print(
+            f"Neuer Deal: {deal['laden']} | {deal['preis']}€ | "
+            f"{deal['start']} -> {deal['end']}"
+        )
+        cal_status = send_calendar(gscript_url, deal)
+        print(f"Calendar POST: {cal_status}")
+        send_ntfy(ntfy_url, deal)
 
-        zeitraum_str = f"{valid_from} bis {valid_to}"
-        print(f"TREFFER: {laden} - {preis:.2f}€ ({zeitraum_str})")
-        send_ntfy(laden, preis, zeitraum_str)
-        add_to_calendar(laden, preis, valid_from, end_cal, o["info"])
-        seen.add(offer_id)
-        neu_gefunden = True
+        seen.add(fp)
+        new_count += 1
 
-    if neu_gefunden:
-        save_seen(seen)
+    save_seen(seen)
+    print(f"Fertig. Neue Deals gemeldet: {new_count}")
 
 
 if __name__ == "__main__":
