@@ -10,7 +10,6 @@ import requests
 
 SOURCES = [
     "https://www.energy-angebote.de/",
-    "https://www.marktguru.de/",
 ]
 
 MAX_PRICE = 0.99
@@ -40,9 +39,10 @@ PRICE_RE = re.compile(r"(\d+)[,.](\d{2})\s*€")
 DATE_RANGE_RE = re.compile(
     r"(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?\s*(?:-|–|bis)\s*(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?"
 )
+UNTIL_DATE_RE = re.compile(r"\bbis\s+(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?")
 TAG_RE = re.compile(r"<[^>]+>")
 BLOCK_RE = re.compile(
-    r"<(?:article|li|div|tr|section)[^>]*>.*?</(?:article|li|div|tr|section)>",
+    r"<(?:a|article|li|div|tr|section)[^>]*>.*?</(?:a|article|li|div|tr|section)>",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -119,45 +119,60 @@ def parse_year(raw_year: str | None, fallback: int) -> int:
 
 def parse_period(text: str, today: date) -> tuple[date, date] | None:
     match = DATE_RANGE_RE.search(text)
-    if not match:
-        return None
-
-    d1, m1, y1, d2, m2, y2 = match.groups()
-    day1, month1 = int(d1), int(m1)
-    day2, month2 = int(d2), int(m2)
-
-    start_year = parse_year(y1, today.year)
-    try:
-        start_dt = date(start_year, month1, day1)
-    except ValueError:
-        return None
-
-    if not y1 and (start_dt - today).days > 180:
-        start_year -= 1
+    if match:
+        d1, m1, y1, d2, m2, y2 = match.groups()
+        start_year = parse_year(y1, today.year)
         try:
-            start_dt = date(start_year, month1, day1)
+            start_dt = date(start_year, int(m1), int(d1))
         except ValueError:
             return None
 
-    end_year = parse_year(y2, start_year)
-    try:
-        end_dt = date(end_year, month2, day2)
-    except ValueError:
-        return None
+        if not y1 and (start_dt - today).days > 180:
+            start_year -= 1
+            try:
+                start_dt = date(start_year, int(m1), int(d1))
+            except ValueError:
+                return None
 
-    if not y2 and end_dt < start_dt:
+        end_year = parse_year(y2, start_year)
         try:
-            end_dt = date(start_year + 1, month2, day2)
+            end_dt = date(end_year, int(m2), int(d2))
         except ValueError:
             return None
 
-    if end_dt < start_dt:
-        return None
+        if not y2 and end_dt < start_dt:
+            try:
+                end_dt = date(start_year + 1, int(m2), int(d2))
+            except ValueError:
+                return None
 
-    return start_dt, end_dt
+        return (start_dt, end_dt) if end_dt >= start_dt else None
+
+    until_match = UNTIL_DATE_RE.search(text)
+    if until_match:
+        d2, m2, y2 = until_match.groups()
+        end_year = parse_year(y2, today.year)
+        try:
+            end_dt = date(end_year, int(m2), int(d2))
+        except ValueError:
+            return None
+
+        if not y2 and end_dt < today and (today - end_dt).days > 180:
+            try:
+                end_dt = date(end_year + 1, int(m2), int(d2))
+            except ValueError:
+                return None
+
+        start_dt = min(today, end_dt)
+        return start_dt, end_dt
+
+    return None
 
 
 def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
+    page_text = clean_html_text(html).lower()
+    page_has_monster = "monster" in page_text
+
     blocks = BLOCK_RE.findall(html)
     if not blocks:
         blocks = [html]
@@ -166,7 +181,7 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
     fallback_period = page_period or (today, today + timedelta(days=6))
 
     stats = {
-        "monster_blocks": 0,
+        "candidates": 0,
         "no_price": 0,
         "too_expensive": 0,
         "store_filtered": 0,
@@ -180,11 +195,17 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
 
     for block in blocks:
         text = clean_html_text(block)
-        if "monster" not in text.lower():
+        if len(text) > 1200:
             continue
-        stats["monster_blocks"] += 1
 
         price_matches = PRICE_RE.findall(text)
+        store = normalize_store(text)
+        has_monster = "monster" in text.lower() or (page_has_monster and store is not None)
+        if not has_monster and not price_matches:
+            continue
+
+        stats["candidates"] += 1
+
         if not price_matches:
             stats["no_price"] += 1
             continue
@@ -195,7 +216,6 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
             stats["too_expensive"] += 1
             continue
 
-        store = normalize_store(text)
         if store not in ALLOWED_STORES:
             stats["store_filtered"] += 1
             continue
