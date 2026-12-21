@@ -35,11 +35,14 @@ ALLOWED_STORES = (
     "Rossmann",
 )
 
-PRICE_RE = re.compile(r"(\d+)[,.](\d{2})\s*€")
+PRICE_RE = re.compile(r"(\d+)[,.](\d{2})\s*€?")
 DATE_RANGE_RE = re.compile(
     r"(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?\s*(?:-|–|bis)\s*(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?"
 )
-UNTIL_DATE_RE = re.compile(r"\bbis\s+(\d{1,2})\.(\d{1,2})\.(?:(\d{2,4}))?")
+UNTIL_DATE_RE = re.compile(
+    r"\b(?:gültig\s+)?bis\s+(\d{1,2})\.(\d{1,2})\.?(?:(\d{2,4}))?",
+    re.IGNORECASE,
+)
 TAG_RE = re.compile(r"<[^>]+>")
 BLOCK_RE = re.compile(
     r"<(?:a|article|li|div|tr|section)[^>]*>.*?</(?:a|article|li|div|tr|section)>",
@@ -216,6 +219,7 @@ def extract_deals(html: str, source_url: str, today: date) -> list[dict]:
         period = parse_period(text, today)
         if not period:
             stats["no_date"] += 1
+            print(f"DEBUG no_date [{store} | {best_price:.2f}]: {text[:220]}")
             continue
 
         start_dt, end_dt = period
