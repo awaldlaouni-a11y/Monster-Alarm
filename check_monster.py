@@ -31,7 +31,7 @@ ALLOWED_STORES = (
     "Rewe",
     "Edeka",
     "Kaufland",
-    "Netto",
+    "Netto Marken Discount",
     "Penny",
     "Trinkgut",
     "Rossmann",
